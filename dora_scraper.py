@@ -6,7 +6,10 @@ import requests
 from bs4 import BeautifulSoup
 import csv
 import json
+import os
+import re
 from datetime import datetime
+from urllib.parse import urljoin, urlparse
 BASE_URL = "https://www.dora.state.co.us/pls/efi/EFI_SEARCH_UI.getDocumentResults"
 PARAMS = {
     "p_title": "Comanche",
@@ -101,13 +104,57 @@ def save_json(records: list[dict], filename: str = None) -> str:
         json.dump(records, f, indent=2, ensure_ascii=False)
     print(f"[OK] Saved {len(records)} record(s) to '{filename}'.")
     return filename
-def scrape(params=PARAMS, output="csv") -> list[dict]:
+def download_documents(records: list[dict], download_dir: str = "documents") -> list[dict]:
+    """
+    For each record that has a *_url field, download the linked document and
+    save it to download_dir.  Adds a 'local_path' key to each record for every
+    downloaded file.
+    """
+    os.makedirs(download_dir, exist_ok=True)
+    for record in records:
+        url_keys = [k for k in record if k.endswith("_url")]
+        for url_key in url_keys:
+            raw_url = record[url_key]
+            # Resolve relative URLs against the base
+            doc_url = urljoin(BASE_URL, raw_url)
+            try:
+                resp = requests.get(doc_url, headers=HEADERS, timeout=60)
+                resp.raise_for_status()
+                # Determine filename from Content-Disposition or URL path
+                disposition = resp.headers.get("Content-Disposition", "")
+                fname_match = re.search(r'filename="?([^";]+)"?', disposition)
+                if fname_match:
+                    filename = fname_match.group(1).strip()
+                else:
+                    filename = os.path.basename(urlparse(doc_url).path) or "document"
+                    if not os.path.splitext(filename)[1]:
+                        ct = resp.headers.get("Content-Type", "")
+                        ext = ".pdf" if "pdf" in ct else ".html" if "html" in ct else ".bin"
+                        filename += ext
+                # Avoid collisions by prefixing with a timestamp if file exists
+                dest = os.path.join(download_dir, filename)
+                if os.path.exists(dest):
+                    base, ext = os.path.splitext(filename)
+                    dest = os.path.join(download_dir, f"{base}_{datetime.now():%Y%m%d_%H%M%S}{ext}")
+                with open(dest, "wb") as fh:
+                    fh.write(resp.content)
+                local_key = url_key.replace("_url", "_local_path")
+                record[local_key] = dest
+                print(f"[OK] Downloaded '{filename}' → '{dest}'")
+            except requests.exceptions.RequestException as e:
+                print(f"[ERROR] Failed to download {doc_url}: {e}")
+    return records
+
+
+def scrape(params=PARAMS, output="csv", download_docs: bool = False) -> list[dict]:
     """Main entry point: fetch, parse, and optionally save results."""
     print(f"[INFO] Fetching results for params: {params}")
     soup = fetch_results(params)
     if not soup:
         return []
     records = parse_results(soup)
+    if download_docs:
+        records = download_documents(records)
     if output == "csv":
         save_csv(records)
     elif output == "json":
@@ -120,7 +167,7 @@ def scrape(params=PARAMS, output="csv") -> list[dict]:
 # Run
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    results = scrape(output="csv")
+    results = scrape(output="csv", download_docs=True)
     # Quick preview of the first 3 records
     for r in results[:3]:
         print(r)
